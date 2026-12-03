@@ -1,10 +1,13 @@
 import enum
 import logging
 import os
+from dataclasses import fields
 from datetime import timedelta
+from pathlib import Path
 from typing import Dict, List, Tuple
 
 import numpy as np
+import xarray as xr
 from gt4py.cartesian.config import build_settings as gt_build_settings, GT4PY_COMPILE_OPT_LEVEL
 from mpi4py import MPI
 
@@ -23,9 +26,11 @@ from ndsl import (
     SubtileGridSizer,
     TilePartitioner,
     Backend,
+    Quantity,
 )
 import ndsl.constants
 from ndsl.comm.comm_abc import Comm
+from ndsl.dsl import gt4py_utils as gt_utils
 from ndsl.dsl.typing import NDSL_GLOBAL_PRECISION
 from ndsl.grid import DampingCoefficients, GridData, MetricTerms
 from ndsl.logging import ndsl_log, ndsl_log_on_rank_0
@@ -33,6 +38,8 @@ from ndsl.optional_imports import cupy as cp
 from ndsl.utils import safe_assign_array
 from fv_flags import FVFlags, FVFlags_to_DycoreConfig
 from ndsl.comm.mpi import MPIComm
+
+FV_TRACERS_AXIS_NAME = "fv_tracers"
 
 TRACERS_IN_FORTRAN = {
     "vapor": 0,
@@ -125,16 +132,15 @@ class GeosDycoreWrapper:
         fortran_mem_space: MemorySpace = MemorySpace.CPU,
     ):
         ndsl_log_on_rank_0.info("Setup pyfv3 (including grid)")
+        self.backend = backend
         # pyfv3 support only 0 and 7 tracers run
         if fv_flags.nwat not in [6, 0]:
-            raise NotImplementedError(
-                f"pyFV3 requires 6 or 0 water tracers to be advected, {fv_flags.nwat} given. Abort."
-            )
+            raise NotImplementedError(f"pyFV3 requires 6 or 0 water tracers to be advected, {fv_flags.nwat} given. Abort.")
         comm = MPIComm()
         comm._comm = fortran_comm
 
         # Make a custom performance collector for the GEOS wrapper
-        self.do_time_core = "PYFV3_TIME_CORE" in os .environ and os.environ["PYFV3_TIME_CORE"].lower() == "true"
+        self.do_time_core = "PYFV3_TIME_CORE" in os.environ and os.environ["PYFV3_TIME_CORE"].lower() == "true"
         if self.do_time_core:
             ndsl_log.info("Timing pyFV3 + interface")
             self.perf_collector = PerformanceCollector("GEOS wrapper", comm)
@@ -227,24 +233,40 @@ class GeosDycoreWrapper:
 
         self._fortran_mem_space = fortran_mem_space
         self._ndsl_mem_space = MemorySpace.GPU if backend.is_gpu_backend() else MemorySpace.CPU
+        self._mpi_comm = fortran_comm
+        self._rank = self._mpi_comm.Get_rank()
+        self._rank_count = self._mpi_comm.Get_size()
+        self._state_dump_enabled = os.getenv("PYFV3_SAVE_STATE", "").lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+        self._state_dump_step = 0
+        self._state_dump_file_initialized = {"input": False, "output": False}
+        if self._state_dump_enabled:
+            self._state_dump_dir = Path(os.getenv("PYFV3_STATE_DUMP_DIR", "."))
+            ndsl_log_on_rank_0.info("The pyFV3 state will be saved to %s", self._state_dump_dir)
+            self._state_dump_every = int(os.getenv("PYFV3_SAVE_STATE_EVERY", "1"))
+            if self._state_dump_every < 1:
+                raise ValueError("PYFV3_SAVE_STATE_EVERY must be a positive integer")
+            self._state_dump_paths = {
+                "input": self._state_dump_dir / "pyfv3_state_input.nc4",
+                "output": self._state_dump_dir / "pyfv3_state_output.nc4",
+            }
+            if self._rank == 0:
+                self._state_dump_dir.mkdir(parents=True, exist_ok=True)
+                for path in self._state_dump_paths.values():
+                    path.unlink(missing_ok=True)
+            self._mpi_comm.Barrier()
 
         self.output_dict = self._allocate_output_dir()
 
         # Feedback information
-        device_ordinal_info = (
-            f"  Device PCI bus id: {cp.cuda.Device(0).pci_bus_id}\n" if backend.is_gpu_backend() else "N/A"
-        )
+        device_ordinal_info = f"  Device PCI bus id: {cp.cuda.Device(0).pci_bus_id}\n" if backend.is_gpu_backend() else "N/A"
         MPS_pipe_directory = os.getenv("CUDA_MPS_PIPE_DIRECTORY", None)
-        MPS_is_on = (
-            MPS_pipe_directory is not None
-            and backend.is_gpu_backend()
-            and os.path.exists(f"{MPS_pipe_directory}/log")
-        )
-        build_status = (
-            f"Build : {os.environ['FV3_DACEMODE']}\n"
-            if backend.is_orchestrated() and "FV3_DACEMODE" in os.environ
-            else ""
-        )
+        MPS_is_on = MPS_pipe_directory is not None and backend.is_gpu_backend() and os.path.exists(f"{MPS_pipe_directory}/log")
+        build_status = f"Build : {os.environ['FV3_DACEMODE']}\n" if backend.is_orchestrated() and "FV3_DACEMODE" in os.environ else ""
         ndsl_log_on_rank_0.info(
             "pyFV3 <> GEOS wrapper initialized (Rank 0):\n"
             f"           Bridge : {fortran_mem_space} <> {self._ndsl_mem_space}\n"
@@ -316,12 +338,19 @@ class GeosDycoreWrapper:
                 diss_estd,
             )
 
+        self._state_dump_step += 1
+        if self._state_dump_enabled and self._state_dump_step % self._state_dump_every == 0:
+            self._save_dycore_state("input")
+
         # Enter orchestrated code - if applicable
         with self.perf_collector.timestep_timer.clock("FVDynamics"):
             self.dynamical_core.step_dynamics(
                 state=self.dycore_state,
                 timer=self.perf_collector.timestep_timer,
             )
+
+        if self._state_dump_enabled and self._state_dump_step % self._state_dump_every == 0:
+            self._save_dycore_state("output")
 
         with self.perf_collector.timestep_timer.clock("dycore-to-numpy"):
             self.output_dict = self._prep_outputs_for_geos()
@@ -337,6 +366,104 @@ class GeosDycoreWrapper:
             self.perf_collector.clear()
 
         return self.output_dict, timings
+
+    def _save_dycore_state(self, phase: str) -> None:
+        """Collect rank-local states and append one synchronized input/output savepoint."""
+        if phase not in self._state_dump_paths:
+            raise ValueError(f"Unknown pyFV3 state snapshot phase: {phase}")
+
+        data_vars = {}
+        for field_info in fields(self.dycore_state):
+            name = field_info.name
+            value = getattr(self.dycore_state, name)
+            if isinstance(value, Quantity):
+                dims = [f"{dim}_{name}" for dim in field_info.metadata["dims"]]
+                data_vars[name] = xr.DataArray(
+                    gt_utils.asarray(value[:]).copy(),
+                    dims=dims,
+                    attrs={
+                        "long_name": field_info.metadata["name"],
+                        "units": field_info.metadata.get("units", "unknown"),
+                    },
+                )
+
+        # Depending on tracer configuration, DycoreState.tracers is either an
+        # NDSL Quantity (already included above) or an FVTracers data-dimensions field.
+        if "tracers" not in data_vars:
+            tracer_dims = [
+                f"{dim}_tracers"
+                for dim in [
+                    ndsl.constants.I_DIM,
+                    ndsl.constants.J_DIM,
+                    ndsl.constants.K_DIM,
+                    FV_TRACERS_AXIS_NAME,
+                ]
+            ]
+            data_vars["tracers"] = xr.DataArray(
+                gt_utils.asarray(self.dycore_state.tracers.as_4D_array()).copy(),
+                dims=tracer_dims,
+                attrs={"long_name": "tracers", "units": "g/kg"},
+            )
+        dataset = xr.Dataset(data_vars=data_vars)
+        local_state = {name: (variable.dims, variable.attrs, variable.values.copy()) for name, variable in dataset.data_vars.items()}
+        rank_states = self._mpi_comm.gather(local_state, root=0)
+        write_error = None
+
+        if self._rank == 0:
+            try:
+                if rank_states is None or len(rank_states) != self._rank_count:
+                    raise RuntimeError("Did not receive a state snapshot from every pyFV3 rank")
+
+                data_vars = {}
+                for name, (dims, attrs, _) in rank_states[0].items():
+                    rank_arrays = [rank_state[name][2] for rank_state in rank_states]
+                    if any(array.shape != rank_arrays[0].shape for array in rank_arrays[1:]):
+                        raise ValueError(f"State field {name!r} has different shapes across ranks")
+                    data_vars[name] = xr.DataArray(
+                        np.stack(rank_arrays, axis=0)[np.newaxis, ...],
+                        dims=("savepoint", "rank", *dims),
+                        attrs=attrs,
+                    )
+
+                savepoint = xr.Dataset(
+                    data_vars=data_vars,
+                    coords={
+                        "savepoint": [self._state_dump_step],
+                        "rank": np.arange(self._rank_count),
+                    },
+                )
+                savepoint.attrs.update(
+                    {
+                        "backend": str(self.backend),
+                        "bdt_seconds": float(self.dycore_state.bdt),
+                        "mdt_seconds": float(self.dycore_state.mdt),
+                        "snapshot": phase,
+                    }
+                )
+
+                output_path = self._state_dump_paths[phase]
+                if not self._state_dump_file_initialized[phase]:
+                    savepoint.to_netcdf(
+                        output_path,
+                        mode="w",
+                        engine="netcdf4",
+                        unlimited_dims=["savepoint"],
+                    )
+                    self._state_dump_file_initialized[phase] = True
+                else:
+                    from netCDF4 import Dataset as NetCDFDataset
+
+                    with NetCDFDataset(output_path, mode="a") as netcdf_file:
+                        savepoint_index = len(netcdf_file.dimensions["savepoint"])
+                        netcdf_file.variables["savepoint"][savepoint_index] = self._state_dump_step
+                        for name, variable in savepoint.data_vars.items():
+                            netcdf_file.variables[name][savepoint_index, ...] = variable.values[0]
+            except Exception as error:
+                write_error = f"{type(error).__name__}: {error}"
+
+        write_error = self._mpi_comm.bcast(write_error, root=0)
+        if write_error is not None:
+            raise RuntimeError(f"Failed to write pyFV3 state snapshot: {write_error}")
 
     def _put_fortran_data_in_dycore(
         self,
