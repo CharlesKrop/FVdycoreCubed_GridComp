@@ -371,6 +371,12 @@ class GeosDycoreWrapper:
         """Collect rank-local states and append one synchronized input/output savepoint."""
         if phase not in self._state_dump_paths:
             raise ValueError(f"Unknown pyFV3 state snapshot phase: {phase}")
+        output_path = self._state_dump_paths[phase]
+        if self._rank == 0:
+            ndsl_log_on_rank_0.info(
+                f"[pyFV3] Saving {phase} state for savepoint {self._state_dump_step} "
+                f"to {output_path}"
+            )
 
         data_vars = {}
         for field_info in fields(self.dycore_state):
@@ -441,7 +447,6 @@ class GeosDycoreWrapper:
                     }
                 )
 
-                output_path = self._state_dump_paths[phase]
                 if not self._state_dump_file_initialized[phase]:
                     savepoint.to_netcdf(
                         output_path,
@@ -464,6 +469,11 @@ class GeosDycoreWrapper:
         write_error = self._mpi_comm.bcast(write_error, root=0)
         if write_error is not None:
             raise RuntimeError(f"Failed to write pyFV3 state snapshot: {write_error}")
+        if self._rank == 0:
+            ndsl_log_on_rank_0.info(
+                f"[pyFV3] Finished saving {phase} state for savepoint "
+                f"{self._state_dump_step} to {output_path}"
+            )
 
     def _put_fortran_data_in_dycore(
         self,
