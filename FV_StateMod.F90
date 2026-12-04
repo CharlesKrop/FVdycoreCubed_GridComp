@@ -1768,6 +1768,7 @@ subroutine FV_Run (STATE, EXPORT, CLOCK, GC, PLE0, RC)
       mfy_r4 = real(FV_Atm(1)%mfy, 4)
       cx_r4  = real(FV_Atm(1)%cx,  4)
       cy_r4  = real(FV_Atm(1)%cy,  4)
+      print *, "RUNNING PYFV3"
       call pyfv3_interface_f_run( &
             comm, &
             FV_Atm(1)%npx, FV_Atm(1)%npy, FV_Atm(1)%npz, FV_Atm(1)%flagstruct%ntiles, &
@@ -1783,6 +1784,7 @@ subroutine FV_Run (STATE, EXPORT, CLOCK, GC, PLE0, RC)
             FV_Atm(1)%ua, FV_Atm(1)%va, FV_Atm(1)%uc, FV_Atm(1)%vc, &
             ! input/output
             mfx_r4, mfy_r4, cx_r4, cy_r4, FV_Atm(1)%diss_est)
+      print *, "FINISHED PYFV3"
       ! workaround to handle single precision requirements for pyFV3 
       FV_Atm(1)%mfx = real(mfx_r4, 8)
       FV_Atm(1)%mfy = real(mfy_r4, 8)
