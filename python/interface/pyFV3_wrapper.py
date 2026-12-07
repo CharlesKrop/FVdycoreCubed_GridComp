@@ -41,7 +41,14 @@ from ndsl.comm.mpi import MPIComm
 
 FV_TRACERS_AXIS_NAME = "fv_tracers"
 
-TRACERS_IN_FORTRAN = {
+TRACERS_IN_FORTRAN_FOR_3_NWAT = {
+    "vapor": 0,
+    "liquid": 1,
+    "ice": 2,
+    "cloud": 3,
+}
+
+TRACERS_IN_FORTRAN_FOR_6_NWAT = {
     "vapor": 0,
     "liquid": 1,
     "ice": 2,
@@ -134,8 +141,8 @@ class GeosDycoreWrapper:
         ndsl_log_on_rank_0.info("Setup pyfv3 (including grid)")
         self.backend = backend
         # pyfv3 support only 0 and 7 tracers run
-        if fv_flags.nwat not in [6, 0]:
-            raise NotImplementedError(f"pyFV3 requires 6 or 0 water tracers to be advected, {fv_flags.nwat} given. Abort.")
+        if fv_flags.nwat not in [6, 3, 0]:
+            raise NotImplementedError(f"pyFV3 requires 6, 3 or 0 water tracers to be advected, {fv_flags.nwat} given. Abort.")
         comm = MPIComm()
         comm._comm = fortran_comm
 
@@ -207,7 +214,9 @@ class GeosDycoreWrapper:
 
         self.tracer_count = tracer_count
         if fv_flags.nwat == 6:
-            tracer_names = TRACERS_IN_FORTRAN
+            tracer_names = TRACERS_IN_FORTRAN_FOR_6_NWAT
+        elif fv_flags.nwat == 3 or fv_flags.nwat == 4:
+            tracer_names = TRACERS_IN_FORTRAN_FOR_3_NWAT
         elif fv_flags.nwat == 0:
             tracer_names = {"vapor": 0}
         pyfv3.tracers.setup_fvtracers(quantity_factory, tracer_count, tracer_names)
@@ -373,10 +382,7 @@ class GeosDycoreWrapper:
             raise ValueError(f"Unknown pyFV3 state snapshot phase: {phase}")
         output_path = self._state_dump_paths[phase]
         if self._rank == 0:
-            ndsl_log_on_rank_0.info(
-                f"[pyFV3] Saving {phase} state for savepoint {self._state_dump_step} "
-                f"to {output_path}"
-            )
+            ndsl_log_on_rank_0.info(f"[pyFV3] Saving {phase} state for savepoint {self._state_dump_step} " f"to {output_path}")
 
         data_vars = {}
         for field_info in fields(self.dycore_state):
@@ -470,10 +476,7 @@ class GeosDycoreWrapper:
         if write_error is not None:
             raise RuntimeError(f"Failed to write pyFV3 state snapshot: {write_error}")
         if self._rank == 0:
-            ndsl_log_on_rank_0.info(
-                f"[pyFV3] Finished saving {phase} state for savepoint "
-                f"{self._state_dump_step} to {output_path}"
-            )
+            ndsl_log_on_rank_0.info(f"[pyFV3] Finished saving {phase} state for savepoint " f"{self._state_dump_step} to {output_path}")
 
     def _put_fortran_data_in_dycore(
         self,
